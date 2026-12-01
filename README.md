@@ -175,6 +175,11 @@ to toggle the port between active and disabled.
   - `off()` → clears the port's network assignment and locks out all tagged VLANs/MACs, blocking all traffic
     while leaving PoE untouched
 - `testConnection` command re-authenticates and reports via the `commStatus` attribute (`online`/`offline`)
-- Logs in fresh before every command (not cached in device state); retries once with a new session on a 401
-- If a command fails (bad credentials, switch/network not found, network error), the driver logs a warning
-  and leaves the `switch` attribute at its last known value rather than guessing
+- Logs in fresh before every command (not cached in device state)
+- Retries transient failures (timeouts, connection errors, 5xx, a 401 on the write) up to twice more, 5s then
+  15s apart, with a fresh login each attempt. Bad credentials, switch/network not found, and other 4xx errors
+  fail immediately. Retries run inline rather than in the background, so a rule that toggles several ports in
+  turn stays sequential (two ports on the same switch can't overwrite each other's change), but the next
+  device in the rule waits while one retries
+- If a command still fails, the driver logs a warning and leaves the `switch` attribute at its last known
+  value rather than guessing

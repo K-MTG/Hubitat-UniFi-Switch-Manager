@@ -2,7 +2,7 @@
  * UniFi Switch Port Manager
  *
  * Filename: unifi-switch-port.groovy
- * Version:  0.1.1
+ * Version:  0.1.2
  *
  * Description:
  * - Represents a single port on a UniFi switch (e.g. a PoE port feeding a
@@ -59,6 +59,23 @@
  *   Hubitat's device state is shown in plaintext in the UI, unlike the
  *   masked `password` preference field, so caching a live session there
  *   would leave a working bearer credential sitting around in the clear.
+ * - Failed commands are retried inline (pauseExecution), not via runIn.
+ *   Every write replaces the switch's whole port_overrides array
+ *   (read-modify-write), so a retry running in the background could
+ *   interleave with another port device's command on the same switch and
+ *   silently overwrite it. Retrying inline keeps a rule that toggles
+ *   several ports in turn strictly sequential, at the cost of holding up
+ *   the next device while this one retries. Re-running an attempt is safe
+ *   even if a timed-out PUT actually landed: it re-reads and writes the
+ *   same values.
+ *
+ * Changes (0.1.2):
+ * - Retry transient failures (timeouts, connection errors, 5xx, a 401 on
+ *   the write) up to twice more, 5s then 15s apart, with a fresh login
+ *   each attempt. Permanent failures (bad credentials, switch/network not
+ *   found, other 4xx) still fail immediately.
+ * - A failed device-list fetch no longer also logs a misleading "Switch
+ *   ... not found"
  *
  * Changes (0.1.1):
  * - Trim/lowercase MAC and network-name comparisons for whitespace safety
@@ -67,6 +84,16 @@
  * Changes (0.1.0):
  * - Initial Release
  */
+
+import groovy.transform.Field
+
+// Seconds to wait before each retry of a failed on()/off(); total attempts
+// is RETRY_DELAYS_SEC.size() + 1. See file header Notes for why inline.
+@Field static final List<Integer> RETRY_DELAYS_SEC = [5, 15]
+
+@Field static final String RESULT_OK = "ok"
+@Field static final String RESULT_RETRY = "retry"
+@Field static final String RESULT_FAIL = "fail"
 
 metadata {
     definition(
@@ -146,7 +173,14 @@ def off() {
 def testConnection() {
     logInfo "Testing connection / credentials"
 
-    if (login()) {
+    Map session = null
+    try {
+        session = login()
+    } catch (Exception ignored) {
+        // already logged by login()
+    }
+
+    if (session) {
         sendEvent(name: "commStatus", value: "online")
         logInfo "Connection OK"
     } else {
@@ -158,68 +192,104 @@ def testConnection() {
 /* ================= Controller API ================= */
 
 /**
- * Logs in, finds the target switch + (for on()) resolves the target
- * network's id, mutates only this port's override entry, and PUTs the
- * full port_overrides array back. Retries once (with a fresh login) on
- * a 401 from the write.
+ * Runs attemptPortState(), retrying transient failures after each delay in
+ * RETRY_DELAYS_SEC. Retries are inline - see file header Notes.
  */
 private boolean applyPortState(boolean active) {
-    for (int attempt = 1; attempt <= 2; attempt++) {
-        Map session = login()
-        if (!session) return false
+    int maxAttempts = RETRY_DELAYS_SEC.size() + 1
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+        String result = attemptPortState(active)
+        if (result == RESULT_OK) return true
+        if (result == RESULT_FAIL) return false
 
-        Map switchDevice = findSwitchDevice(session)
+        if (attempt < maxAttempts) {
+            int delaySec = RETRY_DELAYS_SEC[attempt - 1]
+            logWarn "Attempt ${attempt}/${maxAttempts} failed; retrying in ${delaySec}s"
+            pauseExecution(delaySec * 1000L)
+        }
+    }
+    logWarn "Giving up after ${maxAttempts} attempts"
+    return false
+}
+
+/**
+ * One attempt: logs in, finds the target switch + (for on()) resolves the
+ * target network's id, mutates only this port's override entry, and PUTs
+ * the full port_overrides array back. Returns RESULT_OK, RESULT_RETRY
+ * (transient - worth another attempt with a fresh login) or RESULT_FAIL.
+ */
+private String attemptPortState(boolean active) {
+    Map session
+    Map switchDevice
+    String targetNetworkId = ""
+    try {
+        session = login()
+        if (!session) return RESULT_FAIL
+
+        switchDevice = findSwitchDevice(session)
         if (!switchDevice) {
             logWarn "Switch with MAC ${switchMac} not found on site '${siteName}'"
-            return false
+            return RESULT_FAIL
         }
 
-        String targetNetworkId = ""
         if (active) {
             targetNetworkId = findNetworkIdByName(session, activeNetworkName)
             if (targetNetworkId == null) {
                 logWarn "Network '${activeNetworkName}' not found on site '${siteName}'"
-                return false
+                return RESULT_FAIL
             }
         }
-
-        List overrides = (switchDevice.port_overrides ?: []).collect { new LinkedHashMap(it) }
-        Integer targetIdx = portIdx as Integer
-        Map portOverride = overrides.find { (it.port_idx as Integer) == targetIdx }
-        if (!portOverride) {
-            portOverride = [port_idx: targetIdx, poe_mode: "auto"]
-            overrides << portOverride
-        }
-
-        if (active) {
-            portOverride.native_networkconf_id = targetNetworkId
-            portOverride.tagged_vlan_mgmt = "auto"
-            portOverride.port_security_enabled = false
-            portOverride.port_security_mac_address = []
-        } else {
-            portOverride.native_networkconf_id = ""
-            portOverride.tagged_vlan_mgmt = "block_all"
-            portOverride.port_security_enabled = true
-            portOverride.port_security_mac_address = []
-        }
-
-        Integer status = putPortOverrides(switchDevice._id as String, overrides, session)
-        if (status != null && status < 300) {
-            return true
-        }
-        if (status == 401 && attempt == 1) {
-            logDebug "Got 401, retrying with a fresh session"
-            continue
-        }
-        logWarn "PUT port_overrides failed (status=${status})"
-        return false
+    } catch (Exception e) {
+        // The helper that threw has already logged what failed
+        return isTransient(e) ? RESULT_RETRY : RESULT_FAIL
     }
-    return false
+
+    List overrides = (switchDevice.port_overrides ?: []).collect { new LinkedHashMap(it) }
+    Integer targetIdx = portIdx as Integer
+    Map portOverride = overrides.find { (it.port_idx as Integer) == targetIdx }
+    if (!portOverride) {
+        portOverride = [port_idx: targetIdx, poe_mode: "auto"]
+        overrides << portOverride
+    }
+
+    if (active) {
+        portOverride.native_networkconf_id = targetNetworkId
+        portOverride.tagged_vlan_mgmt = "auto"
+        portOverride.port_security_enabled = false
+        portOverride.port_security_mac_address = []
+    } else {
+        portOverride.native_networkconf_id = ""
+        portOverride.tagged_vlan_mgmt = "block_all"
+        portOverride.port_security_enabled = true
+        portOverride.port_security_mac_address = []
+    }
+
+    Integer status = putPortOverrides(switchDevice._id as String, overrides, session)
+    if (status != null && status < 300) return RESULT_OK
+
+    logWarn "PUT port_overrides failed (status=${status})"
+    // null = no HTTP response (timeout/connection error); 401 = session
+    // rejected, and the next attempt logs in fresh
+    return (status == null || status == 401 || status >= 500) ? RESULT_RETRY : RESULT_FAIL
+}
+
+/**
+ * Timeouts, connection errors and 5xx responses are worth retrying. Any
+ * other HTTP error (e.g. a 401 from a bad login) won't fix itself, and
+ * repeating a bad login can trip the controller's login rate limiting.
+ */
+private boolean isTransient(Exception e) {
+    if (e instanceof groovyx.net.http.HttpResponseException) {
+        Integer status = e.response?.status
+        return status == null || status >= 500
+    }
+    return true
 }
 
 /**
  * stat/device returns the full device list (GET on rest/device 404s on
  * this firmware - see file header Notes). Filtered client-side by MAC.
+ * Returns null if the switch isn't in the list; throws if the fetch fails.
  */
 private Map findSwitchDevice(Map session) {
     Map params = [
@@ -241,10 +311,15 @@ private Map findSwitchDevice(Map session) {
         }
     } catch (Exception e) {
         logWarn "Failed to fetch device list: ${e.message}"
+        throw e
     }
     return found
 }
 
+/**
+ * Returns the network's _id, or null if no network has that name; throws
+ * if the fetch fails.
+ */
 private String findNetworkIdByName(Map session, String name) {
     Map params = [
         uri            : "https://${controllerIp}",
@@ -266,6 +341,7 @@ private String findNetworkIdByName(Map session, String name) {
         }
     } catch (Exception e) {
         logWarn "Failed to fetch network list: ${e.message}"
+        throw e
     }
     return id
 }
@@ -300,10 +376,12 @@ private Integer putPortOverrides(String deviceId, List overrides, Map session) {
 /* ================= HTTP / Auth ================= */
 
 /**
- * Logs in and returns [cookie, csrf], or null on failure. Deliberately
- * not cached in `state` - see file header Notes. The CSRF token is
- * returned directly as an X-Csrf-Token response header on UniFi OS
- * controllers - no JWT cookie decoding needed.
+ * Logs in and returns [cookie, csrf]. Returns null if not configured or
+ * the controller answered without a usable session; throws if the request
+ * itself fails, so callers can tell a timeout from bad credentials.
+ * Deliberately not cached in `state` - see file header Notes. The CSRF
+ * token is returned directly as an X-Csrf-Token response header on UniFi
+ * OS controllers - no JWT cookie decoding needed.
  */
 private Map login() {
     if (!controllerIp || !controllerUsername || !controllerPassword) {
@@ -333,7 +411,7 @@ private Map login() {
         }
     } catch (Exception e) {
         logWarn "Login failed: ${e.message}"
-        return null
+        throw e
     }
 
     if (!cookie || !csrf) {
