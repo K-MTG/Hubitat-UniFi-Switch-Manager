@@ -174,7 +174,8 @@ to toggle the port between active and disabled.
     block
   - `off()` → clears the port's network assignment and locks out all tagged VLANs/MACs, blocking all traffic
     while leaving PoE untouched
-- `testConnection` command re-authenticates and reports via the `commStatus` attribute (`online`/`offline`)
+- `testConnection` command logs in and looks up the configured switch without changing the port, and reports via
+  the `commStatus` attribute (`online`/`offline`)
 - Logs in fresh before every command (not cached in device state)
 - Retries transient failures (timeouts, connection errors, 5xx, a 401 on the write) up to twice more, 5s then
   15s apart, with a fresh login each attempt. Bad credentials, switch/network not found, and other 4xx errors

@@ -2,7 +2,7 @@
  * UniFi Switch Port Manager
  *
  * Filename: unifi-switch-port.groovy
- * Version:  0.1.2
+ * Version:  0.1.3
  *
  * Description:
  * - Represents a single port on a UniFi switch (e.g. a PoE port feeding a
@@ -69,6 +69,14 @@
  *   even if a timed-out PUT actually landed: it re-reads and writes the
  *   same values.
  *
+ * Changes (0.1.3):
+ * - Pick the session cookie by name (TOKEN) from all Set-Cookie headers.
+ *   Newer UniFi OS versions also send a blank LOCAL_UBIC_AUTH cookie on
+ *   login, and sending that one instead gets a 401 on every later request
+ * - testConnection now also reads the device list, so it no longer reports
+ *   "online" when login works but the session is refused
+ * - Debug logging lists the login cookies' names and lengths (never values)
+ *
  * Changes (0.1.2):
  * - Retry transient failures (timeouts, connection errors, 5xx, a 401 on
  *   the write) up to twice more, 5s then 15s apart, with a fresh login
@@ -90,6 +98,9 @@ import groovy.transform.Field
 // Seconds to wait before each retry of a failed on()/off(); total attempts
 // is RETRY_DELAYS_SEC.size() + 1. See file header Notes for why inline.
 @Field static final List<Integer> RETRY_DELAYS_SEC = [5, 15]
+
+// Name of the UniFi OS session cookie set by /api/auth/login
+@Field static final String SESSION_COOKIE = "TOKEN"
 
 @Field static final String RESULT_OK = "ok"
 @Field static final String RESULT_RETRY = "retry"
@@ -170,21 +181,34 @@ def off() {
 
 /* ================= Diagnostics ================= */
 
+/**
+ * Read-only: logs in and looks up the configured switch, which is the same
+ * path on()/off() take before writing. Never changes the port.
+ */
 def testConnection() {
     logInfo "Testing connection / credentials"
 
     Map session = null
+    Map switchDevice = null
+    boolean listFetched = false
     try {
         session = login()
+        if (session) {
+            switchDevice = findSwitchDevice(session)
+            listFetched = true
+        }
     } catch (Exception ignored) {
-        // already logged by login()
+        // already logged by login() / findSwitchDevice()
     }
 
-    if (session) {
-        sendEvent(name: "commStatus", value: "online")
+    sendEvent(name: "commStatus", value: switchDevice ? "online" : "offline")
+    if (switchDevice) {
         logInfo "Connection OK"
+    } else if (listFetched) {
+        logWarn "Logged in, but switch with MAC ${switchMac} not found on site '${siteName}'"
+    } else if (session) {
+        logWarn "Logged in, but the device list could not be read - check the account's Network access and the site name"
     } else {
-        sendEvent(name: "commStatus", value: "offline")
         logWarn "Connection failed - check controller IP/username/password"
     }
 }
@@ -382,6 +406,11 @@ private Integer putPortOverrides(String deviceId, List overrides, Map session) {
  * Deliberately not cached in `state` - see file header Notes. The CSRF
  * token is returned directly as an X-Csrf-Token response header on UniFi
  * OS controllers - no JWT cookie decoding needed.
+ *
+ * The response can carry several Set-Cookie headers, including blank ones
+ * that only clear an old cookie, so walk them all and pick SESSION_COOKIE
+ * by name rather than relying on resp.headers.'Set-Cookie', which yields
+ * just one of them.
  */
 private Map login() {
     if (!controllerIp || !controllerUsername || !controllerPassword) {
@@ -399,13 +428,20 @@ private Map login() {
         timeout           : 15
     ]
 
-    String cookie = null
+    String token = null
     String csrf = null
+    List<String> cookiesSeen = []
     try {
         httpPost(params) { resp ->
-            String setCookie = resp.headers?.'Set-Cookie'
-            if (setCookie) {
-                cookie = setCookie.tokenize(';')[0].trim()
+            resp.headers.each { header ->
+                if ("Set-Cookie".equalsIgnoreCase(header.name as String)) {
+                    // "NAME=value; path=/; ..." - the value may itself contain '='
+                    String pair = (header.value as String).split(';')[0]
+                    String name = pair.split('=', 2)[0].trim()
+                    String value = pair.contains('=') ? pair.split('=', 2)[1].trim() : ""
+                    cookiesSeen << "${name} (${value.length()} chars)".toString()
+                    if (name == SESSION_COOKIE && value) token = value
+                }
             }
             csrf = resp.headers?.'X-Csrf-Token'
         }
@@ -414,13 +450,15 @@ private Map login() {
         throw e
     }
 
-    if (!cookie || !csrf) {
-        logWarn "Login response missing session cookie or CSRF token"
+    logDebug "Login cookies, in order: ${cookiesSeen}"
+    if (!token || !csrf) {
+        String missing = [token ? null : "${SESSION_COOKIE} cookie", csrf ? null : "CSRF token"].findAll().join(" and ")
+        logWarn "Login response missing ${missing} (cookies received: ${cookiesSeen ?: 'none'})"
         return null
     }
 
     logDebug "Login OK"
-    return [cookie: cookie, csrf: csrf]
+    return [cookie: "${SESSION_COOKIE}=${token}".toString(), csrf: csrf]
 }
 
 /* ================= Logging ================= */
